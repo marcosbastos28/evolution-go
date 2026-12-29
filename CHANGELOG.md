@@ -18,6 +18,16 @@
 - **Migração automática do banco de autenticação** — o schema do whatsmeow sobe
   de v14 para v16 (`companion_meta_nonce`, `wasa_root_secret_id`). Roda sozinho
   ao abrir o container; testado com banco SQLite v14 existente.
+- **Instância presa sem QR code** — quando a primeira conexão do pareamento
+  falhava, o cliente morto continuava registrado e `/instance/connect` e
+  `/instance/qr` nunca tentavam de novo. Agora a sessão que não pareou e caiu é
+  reaberta, no máximo uma vez a cada 15 s. Números já pareados não mudam.
+- **Sessões duplicadas depois do logout ou da reconexão** — cada cliente tem o
+  seu canal de encerramento, e o antigo se fecha quando outro assume a
+  instância. Antes os dois disputavam o mesmo canal, e os QR codes do antigo
+  podiam derrubar o novo.
+- **Reinício com dados antigos** — ao vencer o QR code, o cliente reabria com o
+  webhook e os eventos de quando foi criado. Agora relê a instância do banco.
 
 ## v0.7.2
 

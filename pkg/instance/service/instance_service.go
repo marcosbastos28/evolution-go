@@ -258,8 +258,6 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 	if !isInstanceRunning {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Starting new client instance", instance.Id)
 
-		i.killChannel[instance.Id] = make(chan bool)
-
 		clientData := &whatsmeow_service.ClientData{
 			Instance:      instance,
 			Subscriptions: subscribedEvents,
@@ -283,6 +281,11 @@ func (i instances) Connect(data *ConnectStruct, instance *instance_model.Instanc
 		go i.whatsmeowService.StartClient(clientData)
 	} else {
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Instance already running, settings updated without restarting client", instance.Id)
+		// Registrada não quer dizer viva: a sessão de pareamento pode ter caído.
+		if _, err := i.whatsmeowService.EnsurePairingClient(instance.Id); err != nil {
+			i.loggerWrapper.GetLogger(instance.Id).LogError("[%s] Failed to restart pairing client: %v", instance.Id, err)
+			return nil, "", "", err
+		}
 	}
 
 	// logger.LogInfo("Waiting 1 seconds")
@@ -357,8 +360,7 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		case <-time.After(5 * time.Second):
 		}
 
-		delete(i.clientPointer, instance.Id)
-		delete(i.killChannel, instance.Id)
+		i.releaseClient(instance.Id, client)
 
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Logout successful", instance.Id)
 		return instance, nil
@@ -372,8 +374,7 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 		case <-time.After(5 * time.Second):
 		}
 
-		delete(i.clientPointer, instance.Id)
-		delete(i.killChannel, instance.Id)
+		i.releaseClient(instance.Id, client)
 
 		i.loggerWrapper.GetLogger(instance.Id).LogInfo("[%s] Disconnection successful", instance.Id)
 		return instance, nil
@@ -381,6 +382,14 @@ func (i instances) Logout(instance *instance_model.Instance) (*instance_model.In
 
 	i.loggerWrapper.GetLogger(instance.Id).LogWarn("[%s] Ignoring logout as it was not connected", instance.Id)
 	return instance, fmt.Errorf("ignoring logout as it was not connected")
+}
+
+// releaseClient tira o cliente deslogado do mapa. O sinal de encerramento já faz o StartClient abrir
+// outro: apagar sem conferir levaria o novo junto e deixaria duas sessões abertas.
+func (i instances) releaseClient(instanceId string, client *whatsmeow.Client) {
+	if i.clientPointer[instanceId] == client {
+		delete(i.clientPointer, instanceId)
+	}
 }
 
 func (i instances) Status(instance *instance_model.Instance) (*StatusStruct, error) {
@@ -415,37 +424,28 @@ func (i instances) GetQr(instance *instance_model.Instance) (*QrcodeStruct, erro
 	logger := i.loggerWrapper.GetLogger(instance.Id)
 	client := i.clientPointer[instance.Id]
 
-	// Se não há cliente ou o cliente está logado, precisamos iniciar um novo cliente
-	if client == nil || client.IsLoggedIn() {
-		if client != nil && client.IsLoggedIn() {
-			logger.LogInfo("[%s] Client is logged in, starting new instance for QR code", instance.Id)
-		} else {
-			logger.LogInfo("[%s] No client found, starting new instance for QR code", instance.Id)
-		}
+	if client != nil && client.IsLoggedIn() {
+		return nil, fmt.Errorf("session already logged in")
+	}
 
-		// Iniciar nova instância para gerar QR code
-		err := i.whatsmeowService.StartInstance(instance.Id)
-		if err != nil {
-			logger.LogError("[%s] Failed to start instance: %v", instance.Id, err)
-			return nil, fmt.Errorf("failed to start instance: %w", err)
-		}
-
-		// Aguardar um pouco para o cliente iniciar e gerar QR code
+	// Sem cliente, ou com um que não pareou e caiu: abre outro para gerar o QR code
+	started, err := i.whatsmeowService.EnsurePairingClient(instance.Id)
+	if err != nil {
+		logger.LogError("[%s] Failed to start instance: %v", instance.Id, err)
+		return nil, fmt.Errorf("failed to start instance: %w", err)
+	}
+	if started {
 		logger.LogInfo("[%s] Waiting for QR code generation...", instance.Id)
 		time.Sleep(3 * time.Second)
 
-		// Verificar novamente se há cliente
 		client = i.clientPointer[instance.Id]
 		if client != nil && client.IsLoggedIn() {
 			return nil, fmt.Errorf("session already logged in")
 		}
-	} else if !client.IsConnected() {
-		// Se o cliente existe mas não está conectado, pode estar aguardando QR code
-		logger.LogInfo("[%s] Client exists but not connected, checking for existing QR code", instance.Id)
 	}
 
 	// Buscar instância atualizada do banco para pegar o QR code mais recente
-	instance, err := i.instanceRepository.GetInstanceByID(instance.Id)
+	instance, err = i.instanceRepository.GetInstanceByID(instance.Id)
 	if err != nil {
 		return nil, err
 	}
@@ -596,10 +596,9 @@ func (i instances) Delete(id string) error {
 
 	// Limpar todos os recursos da instância antes de deletar
 	delete(i.clientPointer, instance.Id)
-	if i.killChannel[instance.Id] != nil {
-		close(i.killChannel[instance.Id])
-		delete(i.killChannel, instance.Id)
-	}
+	// Sem close: o laço do StartClient encerra ao ver que o cliente saiu do mapa, e um canal fechado
+	// derrubaria o processo se o cliente ainda fosse sinalizar.
+	delete(i.killChannel, instance.Id)
 
 	// Limpar cache via whatsmeow service
 	err = i.whatsmeowService.ClearInstanceCache(instance.Id, instance.Token)
